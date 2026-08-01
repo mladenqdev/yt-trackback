@@ -1,188 +1,142 @@
-// Listen for search requests
+// YT Trackback background service worker — recovers titles of unavailable
+// videos from the Wayback Machine.
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "searchVideo") {
-    // High-level log: search request received
-    console.log(
-      "[YT Trackback] Background received search request for:",
-      message.videoId
-    );
+    console.log(`[YT Trackback] Search request for video: ${message.videoId}`);
     handleSearch(message.videoId).then(sendResponse);
-    return true;
+    return true; // keep the message channel open for the async response
   }
 });
 
-// Archive.org CDX API configuration
-const archiveConfig = {
-  cdxApi: "https://web.archive.org/cdx/search/cdx",
-  waybackApi: "https://web.archive.org/web",
-  // Fields we want from CDX API
-  fields: ["timestamp", "original", "mimetype", "statuscode", "digest"],
-  // Only get HTML snapshots that were successful
-  filters: ["mimetype:text/html", "statuscode:200"],
-  // Collapse duplicate snapshots by digest
-  collapseBy: "digest",
-  // Get newest snapshots first
-  reverse: true,
-  // Limit results to avoid too many snapshots
-  limit: 5,
-};
+const CDX_API = "https://web.archive.org/cdx/search/cdx";
+const WAYBACK_WEB = "https://web.archive.org/web";
 
-async function fetchJson(url) {
-  try {
-    const response = await fetch(url);
-    if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`);
-    }
-    return await response.json();
-  } catch (error) {
-    console.error("Fetch error:", error);
-    throw error;
-  }
-}
+// Snapshots taken after deletion (or consent/login walls) carry one of these
+// instead of the real video title — they must be skipped.
+const GARBAGE_TITLES = new Set([
+  "youtube",
+  "before you continue to youtube",
+  "sign in",
+  "wayback machine",
+  "internet archive",
+  "error",
+  "video unavailable",
+  "404 not found",
+]);
 
-async function fetchText(url) {
-  try {
-    const response = await fetch(url);
-    if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`);
-    }
-    return await response.text();
-  } catch (error) {
-    console.error("Fetch error:", error);
-    throw error;
-  }
-}
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function fetchWithRetry(url, maxRetries = 3, initialDelay = 2000) {
+async function fetchWithRetry(url, maxRetries = 2, initialDelay = 1500) {
   let delay = initialDelay;
-
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+  for (let attempt = 0; ; attempt++) {
     try {
       const response = await fetch(url);
-      if (response.ok) {
-        return response;
-      }
-      if (response.status === 503) {
-        await new Promise((resolve) => setTimeout(resolve, delay));
-        delay *= 2;
-        continue;
-      }
-      throw new Error(`HTTP error! status: ${response.status}`);
+      if (response.ok) return response;
+      throw new Error(`HTTP ${response.status}`);
     } catch (error) {
-      if (attempt === maxRetries) {
-        throw error;
-      }
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      if (attempt >= maxRetries) throw error;
+      await sleep(delay);
       delay *= 2;
     }
   }
 }
 
-async function fetchCdxApi(videoId) {
-  const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
-  const cdxUrl = `https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(
-    videoUrl
-  )}&output=json&fl=original,timestamp,mimetype,statuscode,digest&filter=statuscode:200&filter=mimetype:text/html&collapse=digest&limit=5`;
-
-  // High-level log: starting CDX API request
-  console.log(`[YT Trackback] Querying CDX API for video: ${videoId}`);
-
-  try {
-    await new Promise((resolve) => setTimeout(resolve, 500));
-
-    const response = await fetchWithRetry(cdxUrl);
-    const data = await response.json();
-    if (!data || data.length < 2) {
-      // High-level log: no snapshots found
-      console.log("[YT Trackback] No snapshots found in CDX response");
-      return [];
-    }
-
-    // First row contains field names, rest are snapshots
-    const [fields, ...snapshots] = data;
-    return snapshots;
-  } catch (error) {
-    console.error("CDX API error:", error);
-    throw new Error(`Failed to fetch from CDX API: ${error.message}`);
-  }
+// Returns [timestamp, original] pairs, oldest first — pre-deletion snapshots
+// are the ones that still contain the real title.
+async function fetchCdxSnapshots(pageUrl) {
+  const cdxUrl =
+    `${CDX_API}?url=${encodeURIComponent(pageUrl)}` +
+    "&output=json&fl=timestamp,original" +
+    "&filter=statuscode:200&filter=mimetype:text/html" +
+    "&collapse=digest&limit=8";
+  const response = await fetchWithRetry(cdxUrl);
+  const data = await response.json();
+  if (!Array.isArray(data) || data.length < 2) return [];
+  return data.slice(1); // first row is the header
 }
 
+function decodeEntities(text) {
+  const named = {
+    "&amp;": "&",
+    "&quot;": '"',
+    "&apos;": "'",
+    "&lt;": "<",
+    "&gt;": ">",
+    "&nbsp;": " ",
+  };
+  return text
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) =>
+      String.fromCodePoint(parseInt(hex, 16))
+    )
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&(?:amp|quot|apos|lt|gt|nbsp);/g, (entity) => named[entity]);
+}
+
+function cleanTitle(raw) {
+  let title = decodeEntities(raw).replace(/\s+/g, " ").trim();
+  title = title.replace(/\s*-\s*YouTube$/i, "").trim();
+  if (!title || GARBAGE_TITLES.has(title.toLowerCase())) return null;
+  return title;
+}
+
+const TITLE_PATTERNS = [
+  /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i,
+  /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i,
+  /<meta[^>]+name=["']title["'][^>]+content=["']([^"']+)["']/i,
+  /<title[^>]*>([^<]+)<\/title>/i,
+];
+
 async function extractTitleFromSnapshot(timestamp, originalUrl) {
-  const waybackUrl = `https://web.archive.org/web/${timestamp}/${originalUrl}`;
-
-  try {
-    const response = await fetchWithRetry(waybackUrl);
-    const html = await response.text();
-
-    const patterns = [
-      /<meta\s+property="og:title"\s+content="([^"]+)"/i,
-      /<meta\s+name="title"\s+content="([^"]+)"/i,
-      /<title[^>]*>([^<]+)<\/title>/i,
-      /<h1[^>]*>([^<]+)<\/h1>/i,
-      /<h1 class="[^"]*title[^"]*"[^>]*>([^<]+)<\/h1>/i,
-    ];
-
-    for (const pattern of patterns) {
-      const match = html.match(pattern);
-      if (match && match[1]) {
-        let title = match[1].trim();
-        title = title.replace(/\s*- YouTube$/, "");
-        title = title.replace(/^\s+|\s+$/g, "");
-        title = title.replace(/\s+/g, " ");
-        // High-level log: found title
-        console.log(`[YT Trackback] Found title for snapshot: ${title}`);
-        return {
-          title,
-          source: `wayback-${pattern.source.substring(0, 20)}...`,
-          url: waybackUrl,
-        };
-      }
+  // The id_ modifier serves the archived page without the Wayback toolbar
+  const response = await fetchWithRetry(
+    `${WAYBACK_WEB}/${timestamp}id_/${originalUrl}`
+  );
+  const html = await response.text();
+  for (const pattern of TITLE_PATTERNS) {
+    const match = html.match(pattern);
+    const title = match && cleanTitle(match[1]);
+    if (title) {
+      console.log(`[YT Trackback] Recovered title: ${title}`);
+      return { title, url: `${WAYBACK_WEB}/${timestamp}/${originalUrl}` };
     }
-
-    return null;
-  } catch (error) {
-    console.error("Snapshot fetch error:", error);
-    throw error;
   }
+  return null;
 }
 
 async function handleSearch(videoId) {
+  const pageUrls = [
+    `https://www.youtube.com/watch?v=${videoId}`,
+    `https://youtu.be/${videoId}`,
+  ];
   try {
-    // High-level log: search started
-    console.log(`[YT Trackback] Starting search for video: ${videoId}`);
-    const snapshots = await fetchCdxApi(videoId);
-    if (snapshots.length === 0) {
-      // High-level log: no snapshots found
-      console.log("[YT Trackback] No snapshots found for video.");
-      return { title: null, error: "No snapshots found" };
-    }
-
-    // Try each snapshot until we find a title
-    for (const snapshot of snapshots) {
-      const [originalUrl, timestamp] = snapshot;
+    for (const pageUrl of pageUrls) {
+      let snapshots;
       try {
-        const result = await extractTitleFromSnapshot(timestamp, originalUrl);
-        if (result?.title) {
-          return {
-            title: result.title,
-            source: result.source,
-            snapshot: {
-              timestamp,
-              url: result.url,
-            },
-          };
-        }
+        snapshots = await fetchCdxSnapshots(pageUrl);
       } catch (error) {
-        console.error("Error processing snapshot:", error);
-        continue; // Try next snapshot
+        console.error(`[YT Trackback] CDX error for ${pageUrl}:`, error);
+        continue;
+      }
+      for (const [timestamp, originalUrl] of snapshots) {
+        try {
+          const result = await extractTitleFromSnapshot(timestamp, originalUrl);
+          if (result) {
+            return {
+              title: result.title,
+              source: "wayback",
+              snapshot: { timestamp, url: result.url },
+            };
+          }
+        } catch (error) {
+          console.error("[YT Trackback] Snapshot fetch error:", error);
+        }
+        await sleep(300);
       }
     }
-
-    // High-level log: no title found in any snapshot
-    console.log("[YT Trackback] No title found in any snapshot");
-    return { title: null, error: "No title found in any snapshot" };
+    return { title: null, error: "No usable snapshot found" };
   } catch (error) {
-    console.error("Search error:", error);
+    console.error("[YT Trackback] Search error:", error);
     return { title: null, error: error.message };
   }
 }

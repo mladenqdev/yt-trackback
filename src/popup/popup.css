@@ -122,6 +122,31 @@ h1 {
   gap: 4px;
 }
 
+.video-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.video-link {
+  color: #065fd4;
+  text-decoration: none;
+}
+
+.video-link:hover {
+  text-decoration: underline;
+}
+
+.source-badge {
+  font-size: 11px;
+  color: #5f6368;
+  background-color: #f1f3f4;
+  border-radius: 8px;
+  padding: 1px 6px;
+}
+
 .loader {
   width: 12px;
   height: 12px;

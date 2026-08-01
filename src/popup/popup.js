@@ -1,12 +1,8 @@
 document.addEventListener("DOMContentLoaded", () => {
   const status = document.getElementById("status");
-  const findMissingTitles = document.getElementById("findMissingTitles");
+  const findMissingTitlesButton = document.getElementById("findMissingTitles");
   const unavailableVideos = document.getElementById("unavailableVideos");
-  let currentProgressItems = new Map();
-  let sequentialCounter = 1;
-
-  // High-level log: popup initialized
-  console.log("[YT Trackback] Popup initialized");
+  const progressItems = new Map(); // videoId -> DOM element
 
   function updateStatus(message, isError = false) {
     status.textContent = message;
@@ -14,144 +10,145 @@ document.addEventListener("DOMContentLoaded", () => {
     status.style.color = isError ? "#dc2626" : "#0369a1";
   }
 
-  function createProgressItem(data) {
+  function makeLink(href, text) {
+    const link = document.createElement("a");
+    link.href = href;
+    link.target = "_blank";
+    link.rel = "noreferrer";
+    link.className = "video-link";
+    link.textContent = text;
+    return link;
+  }
+
+  function appendLinks(container, video) {
+    const links = document.createElement("div");
+    links.className = "video-links";
+    if (video.snapshot?.url) {
+      links.appendChild(makeLink(video.snapshot.url, "archived page"));
+    }
+    if (video.source === "local") {
+      const badge = document.createElement("span");
+      badge.className = "source-badge";
+      badge.textContent = "from local snapshot";
+      links.appendChild(badge);
+    }
+    if (!video.title && video.videoId) {
+      // Nothing recovered automatically — offer manual lookups
+      links.appendChild(
+        makeLink(`https://filmot.com/video/${video.videoId}`, "Filmot")
+      );
+      links.appendChild(
+        makeLink(
+          `https://www.google.com/search?q=%22${video.videoId}%22`,
+          "Google"
+        )
+      );
+      links.appendChild(
+        makeLink(
+          `https://web.archive.org/web/*/youtube.com/watch?v=${video.videoId}`,
+          "Wayback"
+        )
+      );
+    }
+    if (links.childNodes.length > 0) container.appendChild(links);
+  }
+
+  function renderVideoItem(video, sequentialNumber) {
     const item = document.createElement("div");
     item.className = "video-item";
 
     const position = document.createElement("span");
     position.className = "position-number";
-
-    let sequentialNumber = currentProgressItems.size + 1;
-    if (currentProgressItems.has(data.videoId)) {
-      sequentialNumber =
-        Array.from(currentProgressItems.keys()).indexOf(data.videoId) + 1;
-    }
+    position.textContent = `#${sequentialNumber} (${video.position})`;
 
     const content = document.createElement("div");
     content.className = "content";
-
     const title = document.createElement("div");
     title.className = "video-title";
+    content.appendChild(title);
 
-    if (data.searching) {
-      title.textContent = `Found unavailable video #${sequentialNumber} at position ${data.position}:`;
-      const status = document.createElement("div");
-      status.className = "status-text";
-      status.innerHTML = 'Fetching title <span class="loader"></span>';
-      content.appendChild(title);
-      content.appendChild(status);
-    } else if (data.title) {
-      position.textContent = `#${sequentialNumber} (${data.position})`;
-      title.textContent = data.title;
-      content.appendChild(title);
+    if (video.searching) {
+      title.textContent = `Unavailable video at position ${video.position}`;
+      const searchStatus = document.createElement("div");
+      searchStatus.className = "status-text";
+      searchStatus.innerHTML = 'Fetching title <span class="loader"></span>';
+      content.appendChild(searchStatus);
     } else {
-      position.textContent = `#${sequentialNumber} (${data.position})`;
-      title.textContent = `[${data.status} video] (ID: ${data.videoId})`;
-      content.appendChild(title);
+      title.textContent =
+        video.title ||
+        `[${video.reason || video.status} video] (ID: ${video.videoId})`;
+      appendLinks(content, video);
     }
 
     item.appendChild(position);
     item.appendChild(content);
+    if (video.videoId) item.title = `Video ID: ${video.videoId}`;
     return item;
   }
 
   function updateProgressDisplay(data) {
-    let progressSection = document.getElementById("searchProgress");
-    if (!progressSection) {
-      progressSection = document.createElement("div");
-      progressSection.id = "searchProgress";
-      progressSection.className = "progress-section";
-      unavailableVideos.appendChild(progressSection);
+    const existing = progressItems.get(data.videoId);
+    const sequentialNumber = existing
+      ? [...progressItems.keys()].indexOf(data.videoId) + 1
+      : progressItems.size + 1;
+    const item = renderVideoItem(data, sequentialNumber);
+    if (existing) {
+      existing.replaceWith(item);
+    } else {
+      unavailableVideos.appendChild(item);
     }
-
-    if (data.videoId) {
-      let progressItem = currentProgressItems.get(data.videoId);
-      if (!progressItem) {
-        progressItem = createProgressItem(data);
-        currentProgressItems.set(data.videoId, progressItem);
-        progressSection.appendChild(progressItem);
-      } else {
-        const newItem = createProgressItem(data);
-        progressSection.replaceChild(newItem, progressItem);
-        currentProgressItems.set(data.videoId, newItem);
-      }
-    }
+    progressItems.set(data.videoId, item);
   }
 
-  // Function to display unavailable videos
   function displayUnavailableVideos(videos) {
     unavailableVideos.innerHTML = "";
-    sequentialCounter = 1;
+    progressItems.clear();
     if (!videos || videos.length === 0) {
-      unavailableVideos.innerHTML =
-        "<div class='video-item'>No unavailable videos found</div>";
+      const empty = document.createElement("div");
+      empty.className = "video-item";
+      empty.textContent =
+        "No unavailable videos found. If YouTube is hiding them, enable " +
+        "'Show unavailable videos' in the playlist's ⋮ menu and scan again.";
+      unavailableVideos.appendChild(empty);
       return;
     }
-    videos.forEach((video) => {
-      const videoElement = document.createElement("div");
-      videoElement.className = "video-item";
-      const positionSpan = document.createElement("span");
-      positionSpan.className = "position-number";
-      positionSpan.textContent = `#${sequentialCounter} (${video.position})`;
-      const titleContainer = document.createElement("div");
-      titleContainer.className = "content";
-      const titleSpan = document.createElement("div");
-      titleSpan.className = "video-title";
-      titleSpan.textContent =
-        video.title || `[${video.reason} video] (ID: ${video.videoId})`;
-      titleContainer.appendChild(titleSpan);
-      videoElement.appendChild(positionSpan);
-      videoElement.appendChild(titleContainer);
-      if (video.videoId) {
-        videoElement.title = `Video ID: ${video.videoId}`;
-      }
-      unavailableVideos.appendChild(videoElement);
-      sequentialCounter++;
+    videos.forEach((video, index) => {
+      unavailableVideos.appendChild(renderVideoItem(video, index + 1));
     });
   }
 
-  // Handle take snapshot button click
-  findMissingTitles.addEventListener("click", async () => {
-    // High-level log: search started
-    console.log("[YT Trackback] Find missing titles button clicked");
+  findMissingTitlesButton.addEventListener("click", async () => {
     try {
       const [tab] = await chrome.tabs.query({
         active: true,
         currentWindow: true,
       });
-      if (!tab.url?.includes("youtube.com/playlist")) {
+      if (!tab?.url?.includes("youtube.com/playlist")) {
         updateStatus("Please open a YouTube playlist first", true);
         return;
       }
       unavailableVideos.innerHTML = "";
-      currentProgressItems.clear();
+      progressItems.clear();
       updateStatus("Finding missing titles...");
-      chrome.tabs.sendMessage(
-        tab.id,
-        { action: "findMissingTitles" },
-        (response) => {
-          if (chrome.runtime.lastError) {
-            console.error("Error sending message:", chrome.runtime.lastError);
-            updateStatus(
-              "Error: Could not communicate with YouTube page. Please refresh the page and try again.",
-              true
-            );
-          }
+      chrome.tabs.sendMessage(tab.id, { action: "findMissingTitles" }, () => {
+        if (chrome.runtime.lastError) {
+          updateStatus(
+            "Could not reach the YouTube page. Refresh the tab and try again.",
+            true
+          );
         }
-      );
+      });
     } catch (error) {
-      console.error("Error:", error);
       updateStatus("Error: " + error.message, true);
     }
   });
 
-  // Listen for messages from content script
-  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((message) => {
     switch (message.type) {
       case "searchProgress":
-        if (message.data.videoId) {
+        if (message.data?.videoId) {
           updateProgressDisplay(message.data);
-        } else if (message.data.status) {
+        } else if (message.data?.status) {
           updateStatus(message.data.status);
         }
         break;
@@ -165,13 +162,15 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  // Initial load of any existing unavailable videos
-  chrome.storage.local.get(["unavailableVideos"], (result) => {
-    if (result.unavailableVideos) {
-      displayUnavailableVideos(result.unavailableVideos);
+  // Show the results of the previous scan, if any
+  chrome.storage.local.get("lastResults", ({ lastResults }) => {
+    if (lastResults?.videos?.length) {
+      updateStatus(
+        `Last scan: ${new Date(lastResults.finishedAt).toLocaleString()}`
+      );
+      displayUnavailableVideos(lastResults.videos);
+    } else {
+      updateStatus("Ready to find missing titles");
     }
   });
-
-  // Show initial status
-  updateStatus("Ready to find missing titles");
 });

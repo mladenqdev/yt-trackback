@@ -1,229 +1,276 @@
-// Initialize content script
-console.log("YT Trackback content script initialized");
+// YT Trackback content script
+console.log("[YT Trackback] content script loaded");
 
-// Listen for messages from popup
+const VIDEO_ROW_SELECTOR = "ytd-playlist-video-renderer";
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ---------------------------------------------------------------------------
+// Messaging helpers — the popup may close at any moment, so every message to
+// it has to swallow "receiving end does not exist" errors.
+
+function safeSendMessage(message) {
+  try {
+    chrome.runtime.sendMessage(message, () => void chrome.runtime.lastError);
+  } catch (error) {
+    // Extension context invalidated (e.g. extension was reloaded) — ignore
+  }
+}
+
+function sendStatus(text) {
+  safeSendMessage({ type: "searchProgress", data: { status: text } });
+}
+
+function sendVideoUpdate(data) {
+  safeSendMessage({ type: "searchProgress", data });
+}
+
+// ---------------------------------------------------------------------------
+// Local playlist tracking: whenever a playlist page is open, remember the
+// titles of all currently available videos. If one of them later becomes
+// unavailable, the title is recovered instantly from storage instead of the
+// Wayback Machine.
+
+function getPlaylistId() {
+  return new URLSearchParams(location.search).get("list");
+}
+
+function getVideoId(row) {
+  const link = row.querySelector('a#video-title, a[href*="watch?v="]');
+  if (!link?.href) return null;
+  try {
+    return new URL(link.href).searchParams.get("v");
+  } catch {
+    return null;
+  }
+}
+
+async function snapshotPlaylist() {
+  const playlistId = getPlaylistId();
+  if (!playlistId || !location.pathname.startsWith("/playlist")) return;
+  const entries = [];
+  for (const row of document.querySelectorAll(VIDEO_ROW_SELECTOR)) {
+    if (classifyRow(row)) continue; // skip unavailable rows
+    const videoId = getVideoId(row);
+    const title = row.querySelector("#video-title")?.textContent?.trim();
+    if (videoId && title) entries.push({ videoId, title });
+  }
+  if (entries.length === 0) return;
+  try {
+    const { snapshots = {} } = await chrome.storage.local.get("snapshots");
+    const playlist = snapshots[playlistId] || { videos: {} };
+    for (const { videoId, title } of entries) {
+      playlist.videos[videoId] = { title, updatedAt: Date.now() };
+    }
+    playlist.updatedAt = Date.now();
+    snapshots[playlistId] = playlist;
+    await chrome.storage.local.set({ snapshots });
+    console.log(
+      `[YT Trackback] Remembered ${entries.length} titles for playlist ${playlistId}`
+    );
+  } catch (error) {
+    console.error("[YT Trackback] Snapshot save failed:", error);
+  }
+}
+
+let snapshotTimer = null;
+function scheduleSnapshot() {
+  clearTimeout(snapshotTimer);
+  snapshotTimer = setTimeout(snapshotPlaylist, 3000);
+}
+
+// YouTube is a SPA — yt-navigate-finish fires on every in-app navigation
+window.addEventListener("yt-navigate-finish", scheduleSnapshot);
+scheduleSnapshot();
+
+// ---------------------------------------------------------------------------
+// Detecting unavailable videos
+
+// Returns "private" | "deleted" | "unavailable" for unavailable rows,
+// null for available ones.
+function classifyRow(row) {
+  const titleText = (row.querySelector("#video-title")?.textContent || "")
+    .trim()
+    .toLowerCase();
+  if (titleText === "[private video]" || titleText === "private video") {
+    return "private";
+  }
+  if (titleText === "[deleted video]" || titleText === "deleted video") {
+    return "deleted";
+  }
+  if (
+    titleText === "[unavailable video]" ||
+    titleText === "[video unavailable]" ||
+    titleText === "video unavailable"
+  ) {
+    return "unavailable";
+  }
+  // Structural fallback (works in any UI language): available rows always
+  // have a channel link and a duration badge, unavailable ones have neither.
+  const hasChannel = !!row.querySelector(
+    "ytd-channel-name a[href], #channel-name a[href]"
+  );
+  const duration = row
+    .querySelector(
+      "ytd-thumbnail-overlay-time-status-renderer, badge-shape, .badge-shape-wiz__text"
+    )
+    ?.textContent?.trim();
+  if (!hasChannel && !duration) return "unavailable";
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Loading the full playlist (YouTube lazy-loads ~100 rows at a time)
+
+async function loadAllVideos() {
+  const countRows = () => document.querySelectorAll(VIDEO_ROW_SELECTOR).length;
+  let lastCount = countRows();
+  let stableRounds = 0;
+  const startTime = Date.now();
+  sendStatus(`Loading playlist videos (${lastCount} loaded)...`);
+  while (stableRounds < 3 && Date.now() - startTime < 60000) {
+    window.scrollTo(0, document.documentElement.scrollHeight);
+    await sleep(1500);
+    const count = countRows();
+    if (count > lastCount) {
+      lastCount = count;
+      stableRounds = 0;
+      sendStatus(`Loading playlist videos (${count} loaded)...`);
+    } else {
+      stableRounds++;
+    }
+  }
+  window.scrollTo(0, 0);
+  return countRows();
+}
+
+// ---------------------------------------------------------------------------
+// Archive lookup via the background service worker
+
+async function searchArchive(videoId) {
+  try {
+    const result = await chrome.runtime.sendMessage({
+      type: "searchVideo",
+      videoId,
+    });
+    if (result?.title) return result;
+    if (result?.error) {
+      console.log(
+        `[YT Trackback] No archive hit for ${videoId}: ${result.error}`
+      );
+    }
+  } catch (error) {
+    console.error(
+      `[YT Trackback] Archive search failed for ${videoId}:`,
+      error
+    );
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Main scan
+
+async function findMissingTitles() {
+  try {
+    const playlistId = getPlaylistId();
+    sendStatus("Scanning playlist...");
+    const total = await loadAllVideos();
+    if (total === 0) {
+      safeSendMessage({
+        type: "error",
+        error:
+          "No playlist videos found on this page — YouTube's layout may have changed.",
+      });
+      return;
+    }
+
+    // Remember every available title while the whole playlist is loaded
+    await snapshotPlaylist();
+    let known = {};
+    try {
+      const { snapshots = {} } = await chrome.storage.local.get("snapshots");
+      known = snapshots[playlistId]?.videos || {};
+    } catch (error) {
+      console.error("[YT Trackback] Could not read local snapshots:", error);
+    }
+
+    const rows = document.querySelectorAll(VIDEO_ROW_SELECTOR);
+    const missing = [];
+    rows.forEach((row, index) => {
+      const reason = classifyRow(row);
+      if (!reason) return;
+      const videoId = getVideoId(row);
+      if (videoId) missing.push({ position: index + 1, videoId, reason });
+    });
+
+    console.log(
+      `[YT Trackback] ${missing.length} unavailable video(s) out of ${total}`
+    );
+    sendStatus(
+      `Found ${missing.length} unavailable video(s), recovering titles...`
+    );
+
+    const results = [];
+    for (const video of missing) {
+      const base = {
+        videoId: video.videoId,
+        position: video.position,
+        reason: video.reason,
+        status: video.reason,
+        isUnavailable: true,
+      };
+      const local = known[video.videoId];
+      if (local?.title) {
+        results.push({ ...base, title: local.title, source: "local" });
+        sendVideoUpdate({
+          ...base,
+          title: local.title,
+          source: "local",
+          searching: false,
+        });
+        continue;
+      }
+      sendVideoUpdate({ ...base, searching: true });
+      const found = await searchArchive(video.videoId);
+      if (found?.title) {
+        results.push({
+          ...base,
+          title: found.title,
+          source: found.source,
+          snapshot: found.snapshot,
+        });
+        sendVideoUpdate({
+          ...base,
+          title: found.title,
+          source: found.source,
+          snapshot: found.snapshot,
+          searching: false,
+        });
+      } else {
+        results.push({ ...base, title: null, source: "none" });
+        sendVideoUpdate({ ...base, searching: false });
+      }
+      await sleep(400); // be polite to archive.org
+    }
+
+    try {
+      await chrome.storage.local.set({
+        lastResults: { playlistId, finishedAt: Date.now(), videos: results },
+      });
+    } catch (error) {
+      console.error("[YT Trackback] Could not persist results:", error);
+    }
+    safeSendMessage({ type: "searchCompleted", unavailableVideos: results });
+  } catch (error) {
+    console.error("[YT Trackback] Scan error:", error);
+    safeSendMessage({ type: "error", error: error.message });
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === "findMissingTitles") {
     findMissingTitles();
     sendResponse({ received: true });
   }
-  return true;
 });
-
-// Function to get video details from search
-async function getVideoDetailsFromSearch(videoId) {
-  try {
-    const result = await new Promise((resolve, reject) => {
-      chrome.runtime.sendMessage(
-        {
-          type: "searchVideo",
-          videoId,
-        },
-        (response) => {
-          if (chrome.runtime.lastError) {
-            console.error("Extension error:", chrome.runtime.lastError);
-            reject(chrome.runtime.lastError);
-            return;
-          }
-          resolve(response);
-        }
-      );
-    });
-    if (result && result.title) {
-      return {
-        title: result.title,
-        source: result.source,
-        snapshot: result.snapshot,
-      };
-    }
-    if (result && result.error) {
-      console.error(
-        `❌ Archive.org search error for ${videoId}:`,
-        result.error
-      );
-    }
-    return null;
-  } catch (error) {
-    console.error(`Error searching Archive.org for ${videoId}:`, error);
-    return null;
-  }
-}
-
-// Function to send progress update to popup
-function sendProgressUpdate(type, data) {
-  chrome.runtime.sendMessage({
-    type: "searchProgress",
-    data: data,
-  });
-}
-
-// Function to check if unavailable videos are shown
-function areUnavailableVideosShown() {
-  try {
-    const playlistItems = document.querySelectorAll(
-      "ytd-playlist-video-renderer"
-    );
-    for (const item of playlistItems) {
-      const text = item.textContent || "";
-      if (
-        text.includes("[Private video]") ||
-        text.includes("[Deleted video]") ||
-        text.includes("[Unavailable video]")
-      ) {
-        return true;
-      }
-    }
-    return false;
-  } catch (error) {
-    console.error("Error checking for unavailable videos:", error);
-    return false;
-  }
-}
-
-// Function to get all videos from the current playlist
-async function getPlaylistVideos() {
-  sendProgressUpdate("status", "Scanning playlist...");
-  console.log("[YT Trackback] Scanning playlist for unavailable videos...");
-  const unavailableShown = areUnavailableVideosShown();
-  if (!unavailableShown) {
-    sendProgressUpdate(
-      "status",
-      "Please enable 'Show unavailable videos' in the playlist menu first"
-    );
-    return [];
-  }
-  const playlistCountText =
-    document.querySelector(
-      "#stats .style-scope.ytd-playlist-sidebar-primary-info-renderer"
-    )?.textContent || "";
-  const totalVideosMatch = playlistCountText.match(/(\d+)/);
-  const expectedTotalVideos = totalVideosMatch
-    ? parseInt(totalVideosMatch[1])
-    : 0;
-  const getLoadedVideoCount = () =>
-    document.querySelectorAll("ytd-playlist-video-renderer").length;
-  let currentCount = getLoadedVideoCount();
-  sendProgressUpdate(
-    "status",
-    `Loading playlist videos (${currentCount}/${expectedTotalVideos})...`
-  );
-  const maxScrollAttempts = 20;
-  const scrollTimeout = 30000; // 30 seconds timeout
-  let scrollAttempts = 0;
-  let lastVideoCount = 0;
-  const startTime = Date.now();
-  while (
-    currentCount < expectedTotalVideos &&
-    scrollAttempts < maxScrollAttempts &&
-    Date.now() - startTime < scrollTimeout
-  ) {
-    window.scrollTo(0, document.documentElement.scrollHeight);
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-    currentCount = getLoadedVideoCount();
-    if (currentCount > expectedTotalVideos) {
-      break;
-    }
-    sendProgressUpdate(
-      "status",
-      `Loading playlist videos (${currentCount}/${expectedTotalVideos})...`
-    );
-    if (currentCount === lastVideoCount) {
-      scrollAttempts++;
-    } else {
-      scrollAttempts = 0;
-      lastVideoCount = currentCount;
-    }
-  }
-  window.scrollTo(0, 0);
-  const finalVideoCount = getLoadedVideoCount();
-  if (finalVideoCount < expectedTotalVideos) {
-    sendProgressUpdate(
-      "status",
-      `Warning: Could only load ${finalVideoCount}/${expectedTotalVideos} videos`
-    );
-  } else {
-    console.log(
-      `[YT Trackback] Finished loading videos. Found ${finalVideoCount}/${expectedTotalVideos} videos.`
-    );
-  }
-  const videos = [];
-  const videoElements = document.querySelectorAll(
-    "ytd-playlist-video-renderer"
-  );
-  let unavailableCount = 0;
-  for (const [index, element] of videoElements.entries()) {
-    const position = index + 1;
-    const videoLink = element.querySelector("a#video-title");
-    const videoId = videoLink
-      ? new URL(videoLink.href).searchParams.get("v")
-      : null;
-    const videoTitle = videoLink?.textContent?.trim() || "Unknown Title";
-    const isPrivate = element.textContent.includes("[Private video]");
-    const isDeleted = element.textContent.includes("[Deleted video]");
-    const isUnavailable = element.textContent.includes("[Unavailable video]");
-    if ((isPrivate || isDeleted || isUnavailable) && videoId) {
-      unavailableCount++;
-      sendProgressUpdate("videoFound", {
-        position,
-        videoId,
-        status: isPrivate ? "private" : isDeleted ? "deleted" : "unavailable",
-        searching: true,
-      });
-      const searchResult = await getVideoDetailsFromSearch(videoId);
-      if (searchResult) {
-        videos.push({
-          title: searchResult.title,
-          videoId,
-          position,
-          isUnavailable: true,
-          reason: isPrivate ? "private" : isDeleted ? "deleted" : "unavailable",
-          source: searchResult.source,
-          snapshot: searchResult.snapshot,
-        });
-        sendProgressUpdate("videoFound", {
-          position,
-          videoId,
-          status: isPrivate ? "private" : isDeleted ? "deleted" : "unavailable",
-          title: searchResult.title,
-          source: searchResult.source,
-          searching: false,
-        });
-      } else {
-        videos.push({
-          title: `[${
-            isPrivate ? "Private" : isDeleted ? "Deleted" : "Unavailable"
-          } video] (ID: ${videoId})`,
-          videoId,
-          position,
-          isUnavailable: true,
-          reason: isPrivate ? "private" : isDeleted ? "deleted" : "unavailable",
-          source: "none",
-        });
-        sendProgressUpdate("videoFound", {
-          position,
-          videoId,
-          status: isPrivate ? "private" : isDeleted ? "deleted" : "unavailable",
-          searching: false,
-        });
-      }
-    }
-  }
-  return videos;
-}
-
-async function findMissingTitles() {
-  try {
-    const videos = await getPlaylistVideos();
-
-    chrome.runtime.sendMessage({
-      type: "searchCompleted",
-      unavailableVideos: videos,
-    });
-  } catch (error) {
-    console.error("Error finding titles:", error);
-    chrome.runtime.sendMessage({
-      type: "error",
-      error: error.message,
-    });
-  }
-}
