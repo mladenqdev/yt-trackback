@@ -13,10 +13,13 @@ document.addEventListener("DOMContentLoaded", () => {
   function makeLink(href, text) {
     const link = document.createElement("a");
     link.href = href;
-    link.target = "_blank";
-    link.rel = "noreferrer";
     link.className = "video-link";
     link.textContent = text;
+    link.addEventListener("click", (event) => {
+      // Open in a background tab — focusing a new tab would close the popup
+      event.preventDefault();
+      chrome.tabs.create({ url: href, active: false });
+    });
     return link;
   }
 
@@ -87,9 +90,12 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function updateProgressDisplay(data) {
-    const existing = progressItems.get(data.videoId);
+    // Keyed by position, not videoId — the same video can appear at several
+    // positions in one playlist
+    const key = data.position;
+    const existing = progressItems.get(key);
     const sequentialNumber = existing
-      ? [...progressItems.keys()].indexOf(data.videoId) + 1
+      ? [...progressItems.keys()].indexOf(key) + 1
       : progressItems.size + 1;
     const item = renderVideoItem(data, sequentialNumber);
     if (existing) {
@@ -97,7 +103,7 @@ document.addEventListener("DOMContentLoaded", () => {
     } else {
       unavailableVideos.appendChild(item);
     }
-    progressItems.set(data.videoId, item);
+    progressItems.set(key, item);
   }
 
   function displayUnavailableVideos(videos) {

@@ -171,7 +171,14 @@ async function searchArchive(videoId) {
 // ---------------------------------------------------------------------------
 // Main scan
 
+let scanInProgress = false;
+
 async function findMissingTitles() {
+  if (scanInProgress) {
+    sendStatus("A scan is already running, please wait...");
+    return;
+  }
+  scanInProgress = true;
   try {
     const playlistId = getPlaylistId();
     sendStatus("Scanning playlist...");
@@ -265,6 +272,8 @@ async function findMissingTitles() {
   } catch (error) {
     console.error("[YT Trackback] Scan error:", error);
     safeSendMessage({ type: "error", error: error.message });
+  } finally {
+    scanInProgress = false;
   }
 }
 
